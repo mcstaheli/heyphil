@@ -2,7 +2,7 @@ import {
   test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ModelingError, assertInsideRoot, cleanName, dateStamp, exportFileName, nameSaysActive, releaseStamp, workingStamp, versionStamp, versionsRow, sheetSafe, isLockedRestriction, hasAnyReadOnly, modelFileName, copyStamp, nextVersion, nextRootVersion, parseVersion, versionTitle, slugKey,
+  ModelingError, assertInsideRoot, cleanName, dateStamp, exportFileName, nameSaysActive, releaseStamp, workingStamp, versionStamp, unlockedStamp, versionsRow, sheetSafe, isLockedRestriction, hasAnyReadOnly, modelFileName, copyStamp, nextVersion, nextRootVersion, parseVersion, versionTitle, slugKey,
 } from '../../server/modeling/rules.js';
 
 // A fake Drive: HeyPhil root R inside shared drive D, with the live
@@ -122,4 +122,12 @@ test('dates and ACTIVE marker (Utah date)', () => {
   assert.equal(nameSaysActive('Philo - Hospitality Model [TEMPLATE] — v1.1 — ACTIVE — LOCKED 2026-11-09'), true);
   assert.equal(nameSaysActive('Philo — v1.0 — LOCKED 2026-09-30'), false);
   assert.equal(slugKey('Senior Living CCRC Model'), 'senior-living-ccrc-model');
+});
+
+test('the Unlock stamp replaces LOCKED and never starts with it', () => {
+  const now = new Date('2026-12-01T12:00:00');
+  const deal = unlockedStamp({ versionName: 'v1', isTemplate: false, email: 'c@x' }, now);
+  assert.equal(deal, 'Unlocked · Deal model v1 · unlocked 2026-12-01 by c@x (was locked)');
+  assert.doesNotMatch(deal, /^LOCKED/);
+  assert.match(unlockedStamp({ versionName: 'v1.3', isTemplate: true, email: 'c@x' }, now), /^Unlocked · Template v1\.3/);
 });

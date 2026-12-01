@@ -5,6 +5,8 @@
 //   lock         - lock a model in place (Drive Lock), optionally then
 //                  Make Active
 //   export       - Excel export of any model
+//   unlock, clear-active - admin-only corrections (a Lock / Make Active
+//                  that shouldn't have happened)
 // Every step is saved as it finishes, with what it created, so:
 //   - the page shows live progress and a clear result,
 //   - a failure stops the action and records which steps were and
@@ -19,7 +21,7 @@ import * as db from './db.js';
 import { broadcastChange } from '../realtime.js';
 import { financialModelOnly } from './export-xlsx.js';
 import {
-  ModelingError, exportFileName, releaseStamp, workingStamp, versionStamp, copyStamp, versionsRow, sheetUrl,
+  ModelingError, exportFileName, releaseStamp, unlockedStamp, workingStamp, versionStamp, copyStamp, versionsRow, sheetUrl,
   hasAnyReadOnly, isLockedRestriction, modelFileName, nextVersion, nextRootVersion, versionTitle,
 } from './rules.js';
 
@@ -311,6 +313,103 @@ export const KINDS = {
     },
   },
 
+  // Admin only (the route checks): reverse a Lock that shouldn't have
+  // happened. Drive's Lock comes off first (nothing else can be written
+  // while it's on), then the sheet's LOCKED stamp is replaced (only in
+  // files HeyPhil made), then HeyPhil's record: Unlocked, and not Active
+  // (an Active model must be locked). The lock snapshot is kept; this
+  // action's record lists it, with who unlocked it and when.
+  unlock: {
+    title: (p) => `Unlock ${p.label}`,
+    steps: [
+      { key: 'check', label: 'Check the model' },
+      { key: 'drive', label: 'Remove the Drive Lock' },
+      { key: 'record', label: 'Mark it Unlocked in HeyPhil (and not Active)' },
+      { key: 'stamp', label: 'Replace the LOCKED stamp in the sheet' },
+    ],
+    run: {
+      async check(ctx) {
+        const m = await db.getModel(ctx.params.modelId);
+        if (!m) throw new ModelingError('That model no longer exists.', 404);
+        if (!m.locked) {
+          // HeyPhil already says unlocked; still clear Drive's Lock if it's on
+          const meta = await g.getFile(m.fileId);
+          if (!hasAnyReadOnly(meta.contentRestrictions)) throw new ModelingError(`${m.version} isn't locked.`, 409);
+        }
+        ctx.state.wasActive = !!m.isActive;
+        ctx.state.lockedBefore = m.locked ? { byEmail: m.lockedByEmail, byName: m.lockedByName, at: m.lockedAt } : null;
+        ctx.state.keptSnapshots = (await db.snapshotsOf(m.id)).map((s) => ({ id: s.id, kind: s.kind, capturedAt: s.capturedAt }));
+        return `${m.isActive ? 'Active, ' : ''}${ctx.state.keptSnapshots.length ? `${ctx.state.keptSnapshots.length} lock snapshot record${ctx.state.keptSnapshots.length === 1 ? '' : 's'} kept` : 'no lock snapshot'}`;
+      },
+      async drive(ctx) {
+        const m = await db.getModel(ctx.params.modelId);
+        const meta = await g.getFile(m.fileId);
+        if (!hasAnyReadOnly(meta.contentRestrictions)) return 'Already unlocked in Drive';
+        await g.unlockFile(m.fileId);
+        return 'Editable in Drive again';
+      },
+      async stamp(ctx) {
+        const m = await db.getModel(ctx.params.modelId);
+        const meta = await g.getFile(m.fileId);
+        if (meta.appProperties?.heyphilCreated !== 'true') return 'Not stamped (a file HeyPhil didn\'t make is left as it is)';
+        const template = await rootTemplate(m);
+        if (!template) return 'Not stamped (no template)';
+        const [[current] = []] = await g.readCells(m.fileId, [template.stampCell]);
+        const hasLockedStamp = /^LOCKED/.test(String(current?.[0] ?? ''));
+        // sheet protections go too (HeyPhil's Lock adds none, but an
+        // old-script lock did) - even when there's no stamp to replace
+        const sheets = await g.readSheetMeta(m.fileId);
+        const protectedIds = sheets.flatMap((sh) => sh.protectedRanges || []).map((r) => r.protectedRangeId);
+        if (!hasLockedStamp && !protectedIds.length) return 'No LOCKED stamp or sheet protections to remove';
+        if (!hasLockedStamp) {
+          await g.writeCells(m.fileId, { deleteProtectedRangeIds: protectedIds });
+          return `${protectedIds.length} sheet protection${protectedIds.length === 1 ? '' : 's'} removed (no LOCKED stamp)`;
+        }
+        await stampCopy(m.fileId, template, {
+          stamp: unlockedStamp({ versionName: versionTitle(m), isTemplate: !!m.templateId, email: ctx.actor.email }),
+          removeProtections: true,
+        });
+        return 'Stamp replaced';
+      },
+      async record(ctx) {
+        const m = await db.getModel(ctx.params.modelId);
+        await db.markUnlocked(m.id);
+        const { forget } = await import('./results.js');
+        forget(m.id);
+        return ctx.state.wasActive ? `${m.version} is Unlocked; no model is Active now` : `${m.version} is Unlocked`;
+      },
+    },
+  },
+
+  // Admin only (the route checks): the model stops being Active; with
+  // restoreId, the model that was Active before it becomes Active again
+  // (one transaction - never a moment with two Active).
+  'clear-active': {
+    title: (p) => `Clear Active ${p.label}`,
+    steps: [{ key: 'apply', label: 'Clear Active' }],
+    run: {
+      async apply(ctx) {
+        const m = await db.getModel(ctx.params.modelId);
+        if (!m) throw new ModelingError('That model no longer exists.', 404);
+        if (!m.isActive) {
+          // a retry after it already happened
+          const now = await db.activeModel({ templateId: m.templateId, projectId: m.projectId });
+          if (ctx.params.restoreId ? now?.id === ctx.params.restoreId : !now) return 'Already done';
+          throw new ModelingError(`${m.version} isn't the Active model any more - nothing changed.`, 409);
+        }
+        if (ctx.params.restoreId) {
+          const prev = await db.getModel(ctx.params.restoreId);
+          if (!prev || prev.hiddenAt || !prev.locked) throw new ModelingError('The earlier Active model is no longer locked and visible - nothing changed.', 409);
+          await assertLockedInDrive(prev);
+          await db.activateModel(prev.id, ctx.actor);
+          return `${prev.version} is Active again (was ${m.version})`;
+        }
+        await db.clearActive(m.id);
+        return `${m.version} is no longer Active; no model is Active now`;
+      },
+    },
+  },
+
   // Save answers into a model's input cells (step 2). Only an Unlocked
   // model registered in HeyPhil; only its mapped input cells; formulas
   // kept unless overridden. Records each change and the results before and
@@ -485,7 +584,7 @@ export async function retry(opId, actor) {
   const existing = await db.getOperation(opId);
   // step-1 actions share some kind names (copy, use-template, export) but
   // not their shape - they can't be resumed by this code
-  const SHAPE = { copy: 'modelId', 'use-template': 'sourceModelId', lock: 'modelId', export: 'modelId', 'set-inputs': 'modelId' };
+  const SHAPE = { copy: 'modelId', 'use-template': 'sourceModelId', lock: 'modelId', export: 'modelId', 'set-inputs': 'modelId', unlock: 'modelId', 'clear-active': 'modelId' };
   if (existing && (!KINDS[existing.kind] || existing.params?.[SHAPE[existing.kind]] === undefined)) {
     throw new ModelingError('This action is from the earlier version of Modeling and can\'t be retried - start it again from the page.', 409);
   }

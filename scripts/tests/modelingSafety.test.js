@@ -116,3 +116,21 @@ test('input writes: only through writeInputCells, which re-checks Drive\'s lock;
   assert.match(setInputs, /if \(m\.locked\) throw/);
   assert.ok(setInputs.indexOf('if (m.locked) throw') < setInputs.indexOf('writeInputCells'));
 });
+
+test('Unlock and Clear Active are admin-only, including their Retry', () => {
+  const routes = fs.readFileSync(path.join(dir, '..', 'routes', 'modeling.js'), 'utf8');
+  for (const r of ["'/models/:id/unlock'", "'/models/:id/clear-active'", "'/models/:id/previous-active'"]) {
+    assert.match(routes, new RegExp(`router\\.(post|get)\\(${r.replace(/[/:]/g, (c) => `\\${c}`)}, requireModelingAdmin,`), `${r} must require an admin`);
+  }
+  assert.match(routes, /ADMIN_KINDS = new Set\(\['unlock', 'clear-active'\]\)/);
+  assert.match(routes, /retry[\s\S]*?ADMIN_KINDS\.has\(existing\.kind\) && !\(await isAdmin/);
+});
+
+test('Unlock only removes the Drive Lock (never sharing permissions) and checks the result', () => {
+  const guard = src('drive-guard.js');
+  const body = guard.match(/export async function unlockFile[\s\S]*?\n\}/)[0];
+  assert.match(body, /await assertInside\(fileId\)/);
+  assert.match(body, /contentRestrictions: \[\{ readOnly: false \}\]/);
+  assert.match(body, /hasAnyReadOnly\(after/);
+  assert.doesNotMatch(body, /permissions/);
+});

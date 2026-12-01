@@ -6,8 +6,8 @@
 // Operation params: `label` is the text shown in Activity; `modelLabel` is
 // the optional description given to a new model ("Higher ADR case").
 import express from 'express';
-import { requireAuth } from '../auth-middleware.js';
-import { requireAppAccess } from '../permissions.js';
+import { requireAuth, makeRequireAdmin } from '../auth-middleware.js';
+import { requireAppAccess, isAdmin } from '../permissions.js';
 import { broadcastChange } from '../realtime.js';
 import * as db from '../modeling/db.js';
 import * as ops from '../modeling/operations.js';
@@ -19,6 +19,11 @@ import { ModelingError, cleanName, cleanNote, nextVersion, nextRootVersion, vers
 const router = express.Router();
 // Only people granted this app (Settings -> App access); admins always.
 router.use(requireAuth, requireAppAccess('modeling'));
+
+// Unlock and Clear Active correct mistakes outside the normal Copy -> edit
+// -> Make Active flow: admins only.
+const ADMIN_KINDS = new Set(['unlock', 'clear-active']);
+const requireModelingAdmin = makeRequireAdmin(isAdmin, 'Only admins can unlock a model or clear Active.');
 
 const actorOf = (req) => ({ email: req.user.email, name: req.user.name || null });
 const intParam = (v) => {
@@ -152,6 +157,31 @@ router.post('/models/:id/lock', handle('lock the model', async (req, res) => {
   await startOp(res, 'lock', ops.ownerKey(m), { modelId: m.id, activate, previousActiveId: current?.id || null, label: versionTitle(m) }, actorOf(req));
 }));
 
+// ---- admin corrections
+// The model that was Active before this one (what Clear Active can restore).
+router.get('/models/:id/previous-active', requireModelingAdmin, handle('look up the earlier Active model', async (req, res) => {
+  const m = await modelOr404(req.params.id);
+  const prev = await db.previousActiveFor(m);
+  res.json({ previous: prev ? { id: prev.id, version: prev.version, label: prev.label } : null });
+}));
+
+router.post('/models/:id/unlock', requireModelingAdmin, handle('unlock the model', async (req, res) => {
+  const m = await modelOr404(req.params.id);
+  await startOp(res, 'unlock', ops.ownerKey(m), { modelId: m.id, label: versionTitle(m) }, actorOf(req));
+}));
+
+router.post('/models/:id/clear-active', requireModelingAdmin, handle('clear Active', async (req, res) => {
+  const m = await modelOr404(req.params.id);
+  if (!m.isActive) throw new ModelingError(`${m.version} isn't the Active model.`, 409);
+  let restoreId = null;
+  if (req.body?.restorePrevious) {
+    const prev = await db.previousActiveFor(m);
+    if (!prev) throw new ModelingError('There is no earlier Active model to restore.', 409);
+    restoreId = prev.id;
+  }
+  await startOp(res, 'clear-active', ops.ownerKey(m), { modelId: m.id, restoreId, label: versionTitle(m) }, actorOf(req));
+}));
+
 router.post('/models/:id/hide', handle('hide the model', async (req, res) => {
   const m = await modelOr404(req.params.id);
   await db.setHidden(m.id, req.body?.hidden !== false, actorOf(req));
@@ -206,6 +236,10 @@ router.post('/use-template', handle('start Use Template', async (req, res) => {
 }));
 
 router.post('/operations/:id/retry', handle('retry the action', async (req, res) => {
+  const existing = await db.getOperation(intParam(req.params.id));
+  if (existing && ADMIN_KINDS.has(existing.kind) && !(await isAdmin(req.user.email.toLowerCase()))) {
+    throw new ModelingError('Only admins can retry this action.', 403);
+  }
   const op = await ops.retry(intParam(req.params.id), actorOf(req));
   broadcastChange('modeling:changed', {});
   res.status(202).json({ operation: op });

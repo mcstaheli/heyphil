@@ -142,6 +142,12 @@ export function versionStamp({ versionName, email, note }, now = new Date()) {
   return withNote(`LOCKED · Deal model ${versionName} · locked ${dateStamp(now)} by ${email}`, note);
 }
 
+// An admin Unlock: replaces the LOCKED stamp (never starts with LOCKED, so
+// the sheet treats the file as editable again).
+export function unlockedStamp({ versionName, isTemplate, email }, now = new Date()) {
+  return `Unlocked · ${isTemplate ? 'Template' : 'Deal model'} ${versionName} · unlocked ${dateStamp(now)} by ${email} (was locked)`;
+}
+
 // An editable copy of a version (never starts with LOCKED, so the sheet
 // treats it as editable).
 export function copyStamp({ sourceName, email }, now = new Date()) {

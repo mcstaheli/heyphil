@@ -314,7 +314,8 @@ const MODEL_SELECT = `
 export async function listTemplates() {
   const { rows: templates } = await pool.query('SELECT * FROM modeling_templates ORDER BY name');
   const { rows: models } = await pool.query(`${MODEL_SELECT} WHERE m.template_id IS NOT NULL ORDER BY m.created_at, m.id`);
-  return templates.map((t) => ({ ...camel(t), models: models.filter((m) => m.template_id === t.id).map(camel) }));
+  const all = await withUnlocks(models.map(camel));
+  return templates.map((t) => ({ ...camel(t), models: all.filter((m) => m.templateId === t.id) }));
 }
 
 export async function getTemplate(id) {
@@ -356,7 +357,7 @@ export async function getProjectDetail(id) {
   const { rows: exports } = await pool.query(`
     SELECT e.*, m.version AS model_version FROM modeling_exports e JOIN modeling_models m ON m.id = e.model_id
     WHERE m.project_id = $1 ORDER BY e.exported_at DESC LIMIT 50`, [id]);
-  return { ...project, models: models.map(camel), exports: exports.map(camel) };
+  return { ...project, models: await withUnlocks(models.map(camel)), exports: exports.map(camel) };
 }
 
 export async function getModel(id) {
@@ -503,6 +504,57 @@ export async function markUnlocked(id) {
   await pool.query(`UPDATE modeling_models SET locked = false, is_active = false, locked_by_email = NULL, locked_by_name = NULL, locked_at = NULL
     WHERE id = $1`, [id]);
 }
+
+// Admin Clear Active: this model stops being Active (it stays locked);
+// no model of its owner is Active afterwards. False if it wasn't Active.
+export async function clearActive(modelId) {
+  const { rowCount } = await pool.query('UPDATE modeling_models SET is_active = false WHERE id = $1 AND is_active', [modelId]);
+  return rowCount > 0;
+}
+
+// The model that was Active before this one became Active (from the Make
+// Active action that activated it), if it still exists, is locked and isn't
+// hidden - what Clear Active offers to restore.
+export async function previousActiveFor(model) {
+  // (compared as text: older operations' params have other shapes, and a
+  // cast would fail on them)
+  const { rows: [op] } = await pool.query(`SELECT kind, params FROM modeling_operations
+    WHERE status = 'succeeded' AND (
+      (kind = 'lock' AND params->>'activate' = 'true' AND params->>'modelId' = $1::text)
+      OR (kind = 'clear-active' AND params->>'restoreId' = $1::text))
+    ORDER BY started_at DESC, id DESC LIMIT 1`, [String(model.id)]);
+  // Make Active recorded what it replaced; a Clear Active restore replaced the model it cleared
+  const prevId = Number(op?.kind === 'lock' ? op.params.previousActiveId : op?.params?.modelId) || null;
+  if (!prevId || prevId === model.id) return null;
+  const prev = await getModel(prevId);
+  if (!prev || !prev.locked || prev.hiddenAt) return null;
+  if ((prev.templateId || null) !== (model.templateId || null) || (prev.projectId || null) !== (model.projectId || null)) return null;
+  return prev;
+}
+
+// The lock snapshots a model has (kept when it's unlocked).
+export async function snapshotsOf(modelId) {
+  const { rows } = await pool.query(`SELECT id, kind, captured_at, captured_by_email FROM modeling_model_snapshots
+    WHERE model_id = $1 ORDER BY captured_at, id`, [modelId]);
+  return rows.map(camel);
+}
+
+// Each model's most recent admin Unlock: { modelId: { byEmail, byName, at, snapshotCount } }.
+async function lastUnlocks(modelIds) {
+  if (!modelIds.length) return {};
+  const { rows } = await pool.query(`SELECT DISTINCT ON (params->>'modelId') params->>'modelId' AS model_id,
+      actor_email, actor_name, finished_at, state
+    FROM modeling_operations WHERE kind = 'unlock' AND status = 'succeeded' AND params->>'modelId' = ANY($1::text[])
+    ORDER BY params->>'modelId', finished_at DESC`, [modelIds.map(String)]);
+  return Object.fromEntries(rows.map((r) => [Number(r.model_id), {
+    byEmail: r.actor_email, byName: r.actor_name, at: r.finished_at, snapshotCount: (r.state?.keptSnapshots || []).length,
+  }]));
+}
+
+const withUnlocks = async (models) => {
+  const u = await lastUnlocks(models.map((m) => m.id));
+  return models.map((m) => ({ ...m, lastUnlock: u[m.id] || null }));
+};
 
 // Make Active: in one transaction the owner's previous Active model stops
 // being Active (it stays Locked) and this one becomes Active.

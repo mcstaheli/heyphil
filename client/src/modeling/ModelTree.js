@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { modelingApi, sheetUrl, when, who } from './api';
 import ActionModal from './ActionModal';
+import { useAccess } from '../access';
 
 // The family tree of a template's or project's models: each model under
 // the one it was copied from. Every row shows the version (and label),
@@ -39,8 +40,38 @@ function Badges({ m }) {
   );
 }
 
+// Admin-only "…" menu: Unlock / Clear Active - corrections for a Lock or
+// Make Active that shouldn't have happened, kept apart from the normal
+// Copy -> edit -> Make Active buttons.
+export function AdminMenu({ m, onUnlock, onClearActive }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const close = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+    const esc = (e) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', close);
+    document.addEventListener('keydown', esc);
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc); };
+  }, [open]);
+  if (!m.locked && !m.isActive) return null;
+  const pick = (fn) => () => { setOpen(false); fn(m); };
+  return (
+    <span className="mdl-admin-menu" ref={ref}>
+      <button type="button" className="mdl-btn mdl-btn-quiet" aria-haspopup="menu" aria-expanded={open} title="Admin actions" onClick={() => setOpen((o) => !o)}>…</button>
+      {open && (
+        <span className="mdl-admin-pop" role="menu">
+          <span className="mdl-admin-head">Admin</span>
+          {m.locked && <button type="button" role="menuitem" onClick={pick(onUnlock)}>Unlock{m.isActive ? ' (and clear Active)' : ''}</button>}
+          {m.isActive && <button type="button" role="menuitem" onClick={pick(onClearActive)}>Clear Active</button>}
+        </span>
+      )}
+    </span>
+  );
+}
+
 // One card in the summary box: the Active model or a starred one.
-function SummaryCard({ m, kind, onCopy, onMakeActive }) {
+function SummaryCard({ m, kind, onCopy, onMakeActive, admin }) {
   return (
     <div className={`mdl-summary-card mdl-summary-${kind}`}>
       <div className="mdl-summary-head">
@@ -62,6 +93,7 @@ function SummaryCard({ m, kind, onCopy, onMakeActive }) {
         <Link className="mdl-btn" to={`/labs/modeling/models/${m.id}/inputs`}>{m.locked ? 'View inputs' : 'Edit inputs'}</Link>
         <button type="button" className="mdl-btn" onClick={() => onCopy(m)}>Copy</button>
         {!m.isActive && <button type="button" className="mdl-btn mdl-btn-primary" onClick={() => onMakeActive(m)}>Make Active</button>}
+        {admin && <AdminMenu m={m} onUnlock={admin.unlock} onClearActive={admin.clearActive} />}
       </div>
     </div>
   );
@@ -86,6 +118,10 @@ export default function ModelTree({ models, ownerName, onAction, onChanged, empt
   const [note, setNote] = useState('');
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState(null);
+  const [unlocking, setUnlocking] = useState(null);
+  const [clearing, setClearing] = useState(null); // { m, previous: undefined (loading) | null | {id, version, label} }
+  const [restore, setRestore] = useState('none');
+  const { isAdmin } = useAccess();
   const rows = useMemo(() => buildTree(models, { showHidden }), [models, showHidden]);
   const hiddenCount = models.filter((m) => m.hiddenAt).length;
   const byId = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
@@ -134,6 +170,15 @@ export default function ModelTree({ models, ownerName, onAction, onChanged, empt
     if (window.confirm(msg)) quick(m, 'hide', { hidden: true }, `Couldn't hide ${m.version}`);
   }
 
+  function startClearActive(m) {
+    setRestore('none');
+    setClearing({ m, previous: undefined });
+    modelingApi('GET', `/models/${m.id}/previous-active`)
+      .then((r) => setClearing((c) => (c && c.m.id === m.id ? { ...c, previous: r.previous } : c)))
+      .catch((err) => setClearing((c) => (c && c.m.id === m.id ? { ...c, previous: null, lookupError: err.message } : c)));
+  }
+
+  const admin = isAdmin ? { unlock: setUnlocking, clearActive: startClearActive } : null;
   const active = models.find((m) => m.isActive);
   const starred = models.filter((m) => m.starredAt && !m.hiddenAt && !m.isActive);
 
@@ -142,9 +187,9 @@ export default function ModelTree({ models, ownerName, onAction, onChanged, empt
       {error && <p className="mdl-error">{error}</p>}
       <div className="mdl-summary">
         {active
-          ? <SummaryCard m={active} kind="active" onCopy={startCopy} onMakeActive={makeActive} />
+          ? <SummaryCard m={active} kind="active" onCopy={startCopy} onMakeActive={makeActive} admin={admin} />
           : <p className="mdl-empty">No Active model yet. When one is ready, Make Active locks it and makes it the official model.</p>}
-        {starred.map((m) => <SummaryCard key={m.id} m={m} kind="starred" onCopy={startCopy} onMakeActive={makeActive} />)}
+        {starred.map((m) => <SummaryCard key={m.id} m={m} kind="starred" onCopy={startCopy} onMakeActive={makeActive} admin={admin} />)}
       </div>
 
       <button type="button" className="mdl-history-toggle" onClick={toggleHistory} aria-expanded={historyOpen}>
@@ -173,6 +218,9 @@ export default function ModelTree({ models, ownerName, onAction, onChanged, empt
                         <b>{m.version}</b>{m.label && <> · {m.label}</>}
                         {from && <div className="mdl-muted">{from}</div>}
                         {m.note && <div className="mdl-muted">{m.note}</div>}
+                        {m.lastUnlock && !m.locked && (
+                          <div className="mdl-muted">Unlocked by {who(m.lastUnlock.byEmail, m.lastUnlock.byName)} on {when(m.lastUnlock.at)}{m.lastUnlock.snapshotCount ? ' · lock snapshot kept' : ''}</div>
+                        )}
                         <div className="mdl-filename">{m.fileName}</div>
                       </span>
                     </div>
@@ -199,6 +247,7 @@ export default function ModelTree({ models, ownerName, onAction, onChanged, empt
                         >{m.starredAt ? '★' : '☆'}</button>
                         <button type="button" className="mdl-btn" onClick={() => onAction({ title: `Export ${title(m)} to Excel`, start: () => modelingApi('POST', `/models/${m.id}/export`) })}>Export</button>
                         {!m.isActive && <button type="button" className="mdl-btn mdl-btn-quiet" disabled={busyId === m.id} onClick={() => hide(m)}>Hide</button>}
+                        {admin && <AdminMenu m={m} onUnlock={admin.unlock} onClearActive={admin.clearActive} />}
                       </>
                     )}
                     {m.hiddenAt && <button type="button" className="mdl-btn" disabled={busyId === m.id} onClick={() => quick(m, 'hide', { hidden: false }, `Couldn't unhide ${m.version}`)}>Unhide</button>}
@@ -215,6 +264,50 @@ export default function ModelTree({ models, ownerName, onAction, onChanged, empt
         </label>
       )}
       </>)}
+
+      {unlocking && (
+        <ActionModal
+          title={`Unlock ${title(unlocking)}`}
+          submitLabel={`Unlock ${unlocking.version}`}
+          onClose={() => { setUnlocking(null); onChanged(); }}
+          onFinished={onChanged}
+          onSubmit={() => modelingApi('POST', `/models/${unlocking.id}/unlock`)}
+        >
+          <p>Admin correction for a model locked by mistake. This will:</p>
+          <ul className="mdl-change-list">
+            <li>Remove the Drive Lock on <b>{unlocking.fileName}</b> - anyone with access to the folder can edit it again.</li>
+            <li>Replace the sheet's “LOCKED” stamp with an Unlocked one.</li>
+            <li>Mark {unlocking.version} <b>Unlocked</b> in HeyPhil (clears who locked it and when).</li>
+            {unlocking.isActive && <li><b>Clear Active</b> - an Active model must be locked, so {ownerName} will have no Active model until you Make Active again.</li>}
+            <li>Keep its lock snapshot in history, recorded as unlocked by you today.</li>
+          </ul>
+          <p className="mdl-muted">Logged in Activity. To change a model normally, Copy it instead.</p>
+        </ActionModal>
+      )}
+
+      {clearing && (
+        <ActionModal
+          title={`Clear Active: ${title(clearing.m)}`}
+          submitLabel={restore === 'previous' && clearing.previous ? `Make ${clearing.previous.version} Active` : 'Clear Active'}
+          canSubmit={clearing.previous !== undefined}
+          onClose={() => { setClearing(null); onChanged(); }}
+          onFinished={onChanged}
+          onSubmit={() => modelingApi('POST', `/models/${clearing.m.id}/clear-active`, { restorePrevious: restore === 'previous' && !!clearing.previous })}
+        >
+          <p>{clearing.m.version} stops being the Active model of {ownerName}. It stays locked{clearing.m.locked ? '' : ' (it isn\'t locked now)'}; nothing changes in the sheet.</p>
+          {clearing.previous === undefined && <p className="mdl-muted">Checking for an earlier Active model…</p>}
+          {clearing.lookupError && <p className="mdl-error">Couldn't check for an earlier Active model ({clearing.lookupError}). Close and try again to have the option of restoring it.</p>}
+          {clearing.previous === null && !clearing.lookupError && <p className="mdl-muted">No earlier Active model to restore - {ownerName} will have no Active model.</p>}
+          {clearing.previous && (
+            <fieldset className="mdl-radio-group">
+              <legend>{title(clearing.previous)} was Active before it.</legend>
+              <label className="mdl-check"><input type="radio" name="restore" checked={restore === 'previous'} onChange={() => setRestore('previous')} /> Make {title(clearing.previous)} Active again</label>
+              <label className="mdl-check"><input type="radio" name="restore" checked={restore === 'none'} onChange={() => setRestore('none')} /> Leave no model Active</label>
+            </fieldset>
+          )}
+          <p className="mdl-muted">Logged in Activity.</p>
+        </ActionModal>
+      )}
 
       {copying && (
         <ActionModal

@@ -15,7 +15,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { Readable } from 'stream';
 import { google } from 'googleapis';
-import { ModelingError, assertInsideRoot, FOLDER_MIME, SPREADSHEET_MIME, isLockedRestriction } from './rules.js';
+import { ModelingError, assertInsideRoot, FOLDER_MIME, SPREADSHEET_MIME, isLockedRestriction, hasAnyReadOnly } from './rules.js';
 
 export const MODELING_ROOT_FOLDER_ID = process.env.MODELING_ROOT_FOLDER_ID || '1wC4dC1fl1W13lMo_PG0hlrTACQU_EjCH';
 export const MODELING_TEMPLATES_FOLDER_ID = process.env.MODELING_TEMPLATES_FOLDER_ID || '16qAqlayHScUh5QjL9pOehhOorMLhI8ys';
@@ -188,6 +188,19 @@ export async function unlockNewCopy(fileId) {
     throw new ModelingError('Refused: HeyPhil only unlocks copies it made itself.', 403);
   }
   await google_().drive.files.update({ fileId, requestBody: { contentRestrictions: [{ readOnly: false }] }, supportsAllDrives: true });
+}
+
+// Admin Unlock of a registered model: removes Drive's Lock (the only thing
+// HeyPhil's Lock sets - sharing/editor permissions are never changed by
+// Lock, so there's nothing to restore there). Checks the result.
+export async function unlockFile(fileId) {
+  await assertInside(fileId);
+  await google_().drive.files.update({ fileId, requestBody: { contentRestrictions: [{ readOnly: false }] }, supportsAllDrives: true });
+  const after = await rawMeta(fileId);
+  if (hasAnyReadOnly(after?.contentRestrictions)) {
+    throw new ModelingError("Drive accepted the unlock request but the file still shows as locked.", 500);
+  }
+  return after;
 }
 
 // ---- Sheets: writes only on copies HeyPhil made ----
